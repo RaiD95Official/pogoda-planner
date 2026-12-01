@@ -1,16 +1,40 @@
-// Google Gemini – REST (generateContent)
+// Google Gemini – REST (generateContent) z automatycznym przełączaniem modeli i fallbackiem
 const API_KEY = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
 
-// Modele Google są co jakiś czas wycofywane, więc próbujemy po kolei kilku.
-// Własny model możesz ustawić w .env (EXPO_PUBLIC_GEMINI_MODEL) – będzie sprawdzony jako pierwszy.
+// Sprawdzamy po kolei najbardziej stabilne modele darmowe
 const MODELS = [
   process.env.EXPO_PUBLIC_GEMINI_MODEL,
-  'gemini-3.5-flash',
-  'gemini-3.8-flash',
   'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
 ].filter(Boolean);
 
-const TIMEOUT_MS = 20000;
+const TIMEOUT_MS = 12000;
+
+// Lokalna inteligentna podpowiedź awaryjna (gdy API Google ma 503 / przeciążenie)
+function buildFallbackAdvice(weather) {
+  const parts = [];
+
+  if (weather.temp <= 0) {
+    parts.push('Załóż ciepłą kurtkę zimową, czapkę i rękawiczki – temperatura spadła poniżej zera.');
+  } else if (weather.temp <= 10) {
+    parts.push('Ubierz cieplejszą kurtkę lub płaszcz, na zewnątrz jest chłodno.');
+  } else if (weather.temp <= 18) {
+    parts.push('Wystarczy lekka kurtka przejściowa lub bluza.');
+  } else {
+    parts.push('Postaw na lekkie, przewiewne ubranie.');
+  }
+
+  if (weather.precipitation === 'rain') {
+    parts.push('Koniecznie zabierz ze sobą parasol.');
+  } else if (weather.precipitation === 'snow') {
+    parts.push('Wybierz nieprzemakalne buty z dobrą podeszwą na śnieg.');
+  } else if (weather.windSpeed >= 8) {
+    parts.push('Wiatr jest dość silny, przyda się coś chroniącego przed podmuchami.');
+  }
+
+  return parts.join(' ');
+}
 
 async function requestAdvice(model, prompt) {
   const controller = new AbortController();
@@ -28,39 +52,40 @@ async function requestAdvice(model, prompt) {
       signal: controller.signal,
     });
   } catch (e) {
-    throw new Error(
-      e && e.name === 'AbortError' ? 'Gemini nie odpowiada (przekroczono czas).' : 'Brak połączenia z Gemini.'
-    );
+    const err = new Error(e?.name === 'AbortError' ? 'Przekroczono czas odpowiedzi.' : 'Brak połączenia z siecią.');
+    err.retryable = true;
+    throw err;
   } finally {
     clearTimeout(timer);
   }
 
-  // Czytamy jako tekst i parsujemy sami – dzięki temu zawsze widać prawdziwy komunikat błędu
   const raw = await response.text();
   let data = null;
   try {
     data = JSON.parse(raw);
-  } catch (e) {
+  } catch {
     data = null;
   }
 
   if (!response.ok) {
-    const apiMessage = data && data.error && data.error.message;
-    const error = new Error(`Gemini (${response.status}, ${model}): ${apiMessage || 'sprawdź klucz API'}`);
-    error.modelUnavailable = response.status === 404; // model wycofany → spróbujemy następnego
+    const apiMessage = data?.error?.message || '';
+    const error = new Error(`Gemini (${response.status}, ${model}): ${apiMessage}`);
+    // Próbujemy kolejny model przy 404 (brak modelu), 429 (limit zapytań) oraz 500/503 (przeciążenie)
+    error.retryable = [404, 429, 500, 503].includes(response.status);
     throw error;
   }
 
-  const candidate = data && Array.isArray(data.candidates) ? data.candidates[0] : null;
-  const parts = candidate && candidate.content && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+  const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+  const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
   const text = parts
-    .map((p) => (p && typeof p.text === 'string' ? p.text : ''))
+    .map((p) => (typeof p?.text === 'string' ? p.text : ''))
     .join('')
     .trim();
 
   if (!text) {
-    const reason = (data && data.promptFeedback && data.promptFeedback.blockReason) || (candidate && candidate.finishReason);
-    throw new Error(`Gemini nie zwrócił tekstu${reason ? ` (${reason})` : ''}.`);
+    const err = new Error('Pusta odpowiedź z modelu.');
+    err.retryable = true;
+    throw err;
   }
   return text;
 }
@@ -79,14 +104,14 @@ export async function getWeatherAdvice(weather) {
     `Dane: temperatura ${weather.temp}°C, odczuwalna ${weather.feelsLike}°C, ${weather.description}, ` +
     `wiatr ${weather.windSpeed} m/s, wilgotność ${weather.humidity}%, ${precipitationText}.`;
 
-  let lastError = null;
   for (const model of MODELS) {
     try {
       return await requestAdvice(model, prompt);
     } catch (e) {
-      lastError = e;
-      if (!e.modelUnavailable) throw e; // inny błąd (klucz, sieć) – nie ma sensu próbować dalej
+      if (!e.retryable) throw e;
     }
   }
-  throw lastError;
+
+  // Jeśli wszystkie modele mają chwilowo 503/429, zwracamy lokalną poradę na bazie realnej pogody
+  return buildFallbackAdvice(weather);
 }
