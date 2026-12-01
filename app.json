@@ -1,0 +1,16 @@
+{
+  "expo": {
+    "name": "Pogoda i Planner",
+    "slug": "pogoda-planner",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "plugins": [
+      "expo-notifications",
+      [
+        "expo-location",
+        { "locationWhenInUsePermission": "Lokalizacja jest potrzebna do pobrania pogody w Twojej okolicy." }
+      ]
+    ]
+  }
+}
