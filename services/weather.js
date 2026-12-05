@@ -21,6 +21,55 @@ export function getWeatherIconName(conditionId, isNight = false) {
   return 'cloud-outline';
 }
 
+function parseWeatherResponses(data, fData) {
+  const conditionId = data.weather?.[0]?.id ?? 800;
+
+  let hourly = [];
+  let minTemp = Math.round(data.main.temp_min);
+  let maxTemp = Math.round(data.main.temp_max);
+
+  if (fData) {
+    const list = fData.list || [];
+
+    hourly = list.map((item) => {
+      const d = new Date(item.dt * 1000);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const itemCondId = item.weather?.[0]?.id ?? 800;
+      const isNightItem = item.sys?.pod === 'n';
+      return {
+        dt: item.dt,
+        time: `${hh}:${mm}`,
+        temp: Math.round(item.main.temp),
+        pop: Math.round((item.pop ?? 0) * 100),
+        icon: getWeatherIconName(itemCondId, isNightItem),
+      };
+    });
+
+    if (hourly.length > 0) {
+      const temps = [Math.round(data.main.temp), ...hourly.map((h) => h.temp)];
+      minTemp = Math.min(...temps);
+      maxTemp = Math.max(...temps);
+    }
+  }
+
+  return {
+    city: data.name || 'Wybrana lokalizacja',
+    temp: Math.round(data.main.temp),
+    minTemp,
+    maxTemp,
+    feelsLike: Math.round(data.main.feels_like),
+    humidity: data.main.humidity,
+    windSpeed: data.wind?.speed ?? 0,
+    description: data.weather?.[0]?.description ?? '',
+    conditionId,
+    precipitation: getPrecipitationType(conditionId),
+    sunrise: data.sys.sunrise * 1000,
+    sunset: data.sys.sunset * 1000,
+    hourly,
+  };
+}
+
 export async function fetchWeather(latitude, longitude) {
   if (!API_KEY) {
     throw new Error('Brak EXPO_PUBLIC_OPENWEATHER_API_KEY w pliku .env (po zmianie zrestartuj: npx expo start -c).');
@@ -37,53 +86,32 @@ export async function fetchWeather(latitude, longitude) {
   }
 
   const data = await currentRes.json();
-  const conditionId = data.weather?.[0]?.id ?? 800;
+  const fData = forecastRes.ok ? await forecastRes.json() : null;
+  return parseWeatherResponses(data, fData);
+}
 
-  let hourly = [];
-  let minTemp = Math.round(data.main.temp_min);
-  let maxTemp = Math.round(data.main.temp_max);
-
-  if (forecastRes.ok) {
-    const fData = await forecastRes.json();
-    const list = fData.list || [];
-
-    hourly = list.map((item) => {
-      const d = new Date(item.dt * 1000);
-      const hh = String(d.getHours()).padStart(2, '0');
-      const mm = String(d.getMinutes()).padStart(2, '0');
-      const itemCondId = item.weather?.[0]?.id ?? 800;
-      const isNightItem = item.sys?.pod === 'n';
-      return {
-        dt: item.dt,
-        time: `${hh}:${mm}`,
-        temp: Math.round(item.main.temp),
-        pop: Math.round((item.pop ?? 0) * 100), // szansa opadów w %
-        icon: getWeatherIconName(itemCondId, isNightItem),
-      };
-    });
-
-    if (hourly.length > 0) {
-      const temps = [Math.round(data.main.temp), ...hourly.map((h) => h.temp)];
-      minTemp = Math.min(...temps);
-      maxTemp = Math.max(...temps);
-    }
+export async function fetchWeatherByCity(cityName) {
+  if (!API_KEY) {
+    throw new Error('Brak EXPO_PUBLIC_OPENWEATHER_API_KEY w pliku .env (po zmianie zrestartuj: npx expo start -c).');
   }
 
-  return {
-    city: data.name || 'Twoja lokalizacja',
-    temp: Math.round(data.main.temp),
-    minTemp,
-    maxTemp,
-    feelsLike: Math.round(data.main.feels_like),
-    humidity: data.main.humidity,
-    windSpeed: data.wind?.speed ?? 0,
-    description: data.weather?.[0]?.description ?? '',
-    conditionId,
-    precipitation: getPrecipitationType(conditionId), // 'rain' | 'snow' | null
-    sunrise: data.sys.sunrise * 1000,
-    sunset: data.sys.sunset * 1000,
-    hourly,
-  };
+  const q = encodeURIComponent(cityName.trim());
+  const query = `q=${q}&units=metric&lang=pl&appid=${API_KEY}`;
+  const [currentRes, forecastRes] = await Promise.all([
+    fetch(`${CURRENT_URL}?${query}`),
+    fetch(`${FORECAST_URL}?${query}&cnt=8`),
+  ]);
+
+  if (currentRes.status === 404) {
+    throw new Error(`Nie znaleziono miasta "${cityName}". Sprawdź pisownię.`);
+  }
+  if (!currentRes.ok) {
+    throw new Error(`OpenWeather zwrócił błąd ${currentRes.status}.`);
+  }
+
+  const data = await currentRes.json();
+  const fData = forecastRes.ok ? await forecastRes.json() : null;
+  return parseWeatherResponses(data, fData);
 }
 
 // Noc = przed wschodem lub po zachodzie słońca

@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   ImageBackground,
+  KeyboardAvoidingView,
+  Modal,
   Platform,
   RefreshControl,
   ScrollView,
@@ -9,20 +12,25 @@ import {
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
 import LottieView from 'lottie-react-native';
 import * as Location from 'expo-location';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 
 import { useTheme } from '../theme/ThemeContext';
-import { fetchWeather, getWeatherIconName, isNightNow } from '../services/weather';
+import { useAdmin } from '../context/AdminContext';
+import { fetchWeather, fetchWeatherByCity, getWeatherIconName, isNightNow } from '../services/weather';
 import { getWeatherAdvice } from '../services/gemini';
 import { FALLBACK_COLORS, getBackgroundSeason, getBackgroundUrl } from '../constants/backgrounds';
 import { getSeason } from '../utils/date';
 
 const FALLBACK_COORDS = { latitude: 52.2297, longitude: 21.0122 };
+const CUSTOM_CITY_KEY = 'weather_custom_city_v1';
+const QUICK_CITIES = ['Poznań', 'Warszawa', 'Zakopane', 'Gdańsk', 'Reykjavik'];
 const DAYS_SHORT = ['Niedziela', 'Poniedziałek', 'Wtorek', 'Środa', 'Czwartek', 'Piątek', 'Sobota'];
 
 function formatCenterDate(date = new Date()) {
@@ -45,14 +53,35 @@ async function getCoords() {
 
 export default function WeatherScreen() {
   const { colors, isDark, isAuto, setAutoDark, setManualDark, resetToAuto } = useTheme();
+  const { simulatedWeather, simulatedSeason, setActivePreset } = useAdmin();
 
   const [weather, setWeather] = useState(null);
+  const [customCity, setCustomCity] = useState(null);
+  const [cityLoaded, setCityLoaded] = useState(false);
+
+  // Modal wyboru lokalizacji
+  const [locationModal, setLocationModal] = useState(false);
+  const [cityInput, setCityInput] = useState('');
+  const [searchingCity, setSearchingCity] = useState(false);
+
   const [advice, setAdvice] = useState('');
   const [adviceLoading, setAdviceLoading] = useState(false);
   const [adviceError, setAdviceError] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+
+  const activeWeather = simulatedWeather || weather;
+
+  // Wczytanie zapisanego miasta z pamięci telefonu
+  useEffect(() => {
+    AsyncStorage.getItem(CUSTOM_CITY_KEY)
+      .then((saved) => {
+        if (saved) setCustomCity(saved);
+      })
+      .catch(() => {})
+      .finally(() => setCityLoaded(true));
+  }, []);
 
   const loadAdvice = useCallback(async (w) => {
     setAdviceLoading(true);
@@ -67,40 +96,96 @@ export default function WeatherScreen() {
     }
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (cityOverride) => {
     setError(null);
     try {
-      const { latitude, longitude } = await getCoords();
-      const w = await fetchWeather(latitude, longitude);
+      const targetCity = cityOverride !== undefined ? cityOverride : customCity;
+      let w;
+      if (targetCity) {
+        w = await fetchWeatherByCity(targetCity);
+      } else {
+        const { latitude, longitude } = await getCoords();
+        w = await fetchWeather(latitude, longitude);
+      }
       setWeather(w);
-      setAutoDark(isNightNow(w));
-      loadAdvice(w);
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [loadAdvice, setAutoDark]);
+  }, [customCity]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (cityLoaded) {
+      load();
+    }
+  }, [cityLoaded, load]);
 
   useEffect(() => {
-    if (!weather) return undefined;
+    if (simulatedWeather) {
+      setAutoDark(Boolean(simulatedWeather.isNight));
+      loadAdvice(simulatedWeather);
+    } else if (weather) {
+      setAutoDark(isNightNow(weather));
+      loadAdvice(weather);
+    }
+  }, [simulatedWeather, weather, setAutoDark, loadAdvice]);
+
+  useEffect(() => {
+    if (!weather || simulatedWeather) return undefined;
     const timer = setInterval(() => setAutoDark(isNightNow(weather)), 60000);
     return () => clearInterval(timer);
-  }, [weather, setAutoDark]);
+  }, [weather, simulatedWeather, setAutoDark]);
+
+  const handleSelectCustomCity = async (nameToSet) => {
+    const trimmed = nameToSet.trim();
+    if (!trimmed) return;
+
+    setSearchingCity(true);
+    try {
+      const w = await fetchWeatherByCity(trimmed);
+      setActivePreset('real'); // wyłącz symulację admina, aby pokazać wybrane miasto
+      setCustomCity(trimmed);
+      setWeather(w);
+      setError(null);
+      await AsyncStorage.setItem(CUSTOM_CITY_KEY, trimmed).catch(() => {});
+      setCityInput('');
+      setLocationModal(false);
+    } catch (e) {
+      Alert.alert('Błąd lokalizacji', e.message);
+    } finally {
+      setSearchingCity(false);
+    }
+  };
+
+  const handleUseGps = async () => {
+    setSearchingCity(true);
+    try {
+      setActivePreset('real');
+      setCustomCity(null);
+      await AsyncStorage.removeItem(CUSTOM_CITY_KEY).catch(() => {});
+      const { latitude, longitude } = await getCoords();
+      const w = await fetchWeather(latitude, longitude);
+      setWeather(w);
+      setError(null);
+      setCityInput('');
+      setLocationModal(false);
+    } catch (e) {
+      Alert.alert('Błąd GPS', e.message);
+    } finally {
+      setSearchingCity(false);
+    }
+  };
 
   const onRefresh = () => {
     setRefreshing(true);
     load();
   };
 
-  const season = getSeason();
-  const backgroundUrl = getBackgroundUrl(season, weather?.precipitation);
-  const fallbackColor = FALLBACK_COLORS[getBackgroundSeason(season, weather?.precipitation)];
+  const season = simulatedSeason || getSeason();
+  const backgroundUrl = getBackgroundUrl(season, activeWeather?.precipitation);
+  const fallbackColor = FALLBACK_COLORS[getBackgroundSeason(season, activeWeather?.precipitation)];
 
   const cardBg = isDark ? 'rgba(16, 22, 20, 0.76)' : 'rgba(22, 34, 30, 0.62)';
   const cardBorder = isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(255, 255, 255, 0.24)';
@@ -112,7 +197,6 @@ export default function WeatherScreen() {
       style={[styles.flex, { backgroundColor: fallbackColor }]}
       resizeMode="cover"
     >
-      {/* Przyciemnienie dopasowane do trybu noc/dzień */}
       <View
         style={[
           StyleSheet.absoluteFill,
@@ -120,10 +204,9 @@ export default function WeatherScreen() {
         ]}
       />
 
-      {/* Animacja deszczu lub śniegu Lottie */}
-      {weather?.precipitation && (
+      {activeWeather?.precipitation && (
         <LottieView
-          source={weather.precipitation === 'snow' ? require('../assets/snow.json') : require('../assets/rain.json')}
+          source={activeWeather.precipitation === 'snow' ? require('../assets/snow.json') : require('../assets/rain.json')}
           autoPlay
           loop
           resizeMode="cover"
@@ -136,14 +219,22 @@ export default function WeatherScreen() {
         contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FFFFFF" />}
       >
-        {/* Górny pasek: pigułka lokalizacji po lewej, przełącznik motywu po prawej */}
         <View style={styles.topRow}>
-          <View style={[styles.pill, { backgroundColor: cardBg, borderColor: cardBorder }]}>
-            <Ionicons name="navigate" size={13} color={aiAccent} />
+          {/* Klikalna pigułka wyboru lokalizacji (GPS lub własne miasto) */}
+          <TouchableOpacity
+            onPress={() => {
+              setCityInput(customCity || '');
+              setLocationModal(true);
+            }}
+            activeOpacity={0.8}
+            style={[styles.pill, { backgroundColor: cardBg, borderColor: cardBorder }]}
+          >
+            <Ionicons name={customCity ? 'location' : 'navigate'} size={13} color={aiAccent} />
             <Text style={styles.pillCity} numberOfLines={1}>
-              {weather ? weather.city : 'Lokalizacja...'}
+              {activeWeather ? activeWeather.city : 'Wybierz miasto'}
             </Text>
-          </View>
+            <Ionicons name="chevron-down" size={13} color="rgba(255,255,255,0.8)" />
+          </TouchableOpacity>
 
           <View style={[styles.pill, styles.modePill, { backgroundColor: cardBg, borderColor: cardBorder }]}>
             <Ionicons name={isDark ? 'moon' : 'sunny'} size={13} color="#FDE68A" />
@@ -163,9 +254,9 @@ export default function WeatherScreen() {
           </View>
         </View>
 
-        {loading && <ActivityIndicator size="large" color="#FFFFFF" style={styles.loader} />}
+        {loading && !activeWeather && <ActivityIndicator size="large" color="#FFFFFF" style={styles.loader} />}
 
-        {error && (
+        {error && !activeWeather && (
           <View style={[styles.card, { backgroundColor: cardBg, borderColor: cardBorder }]}>
             <Text style={styles.errorTitle}>Nie udało się pobrać pogody</Text>
             <Text style={styles.errorSub}>{error}</Text>
@@ -175,32 +266,30 @@ export default function WeatherScreen() {
           </View>
         )}
 
-        {weather && (
+        {activeWeather && (
           <>
-            {/* WYŚRODKOWANY HERO BLOCK */}
             <View style={styles.centerHero}>
               <Text style={styles.dateSub}>{formatCenterDate()}</Text>
 
               <View style={styles.tempRow}>
                 <Ionicons
-                  name={getWeatherIconName(weather.conditionId, isDark)}
+                  name={getWeatherIconName(activeWeather.conditionId, isDark)}
                   size={44}
                   color="#FFFFFF"
                   style={styles.heroIcon}
                 />
-                <Text style={styles.heroTemp}>{weather.temp}°</Text>
+                <Text style={styles.heroTemp}>{activeWeather.temp}°</Text>
               </View>
 
-              <Text style={styles.heroDesc}>{weather.description}</Text>
+              <Text style={styles.heroDesc}>{activeWeather.description}</Text>
 
               <View style={styles.rangeBadge}>
                 <Text style={styles.rangeText}>
-                  Max {weather.maxTemp}°  ·  Min {weather.minTemp}°
+                  Max {activeWeather.maxTemp}°  ·  Min {activeWeather.minTemp}°
                 </Text>
               </View>
             </View>
 
-            {/* GŁÓWNA KARTA AI (Hero Card z akcentowaną ramką) */}
             <View
               style={[
                 styles.aiHeroCard,
@@ -218,7 +307,7 @@ export default function WeatherScreen() {
 
                 {!adviceLoading && (
                   <TouchableOpacity
-                    onPress={() => loadAdvice(weather)}
+                    onPress={() => loadAdvice(activeWeather)}
                     style={styles.refreshCircle}
                     hitSlop={10}
                   >
@@ -235,33 +324,31 @@ export default function WeatherScreen() {
               )}
             </View>
 
-            {/* BENTO GRID: 3 kafelki parametrów obok siebie */}
             <View style={styles.bentoRow}>
               <View style={[styles.bentoTile, { backgroundColor: cardBg, borderColor: cardBorder }]}>
                 <Ionicons name="thermometer-outline" size={20} color={aiAccent} />
-                <Text style={styles.bentoValue}>{weather.feelsLike}°</Text>
+                <Text style={styles.bentoValue}>{activeWeather.feelsLike}°</Text>
                 <Text style={styles.bentoLabel}>Odczuwalna</Text>
               </View>
 
               <View style={[styles.bentoTile, { backgroundColor: cardBg, borderColor: cardBorder }]}>
                 <Ionicons name="speedometer-outline" size={20} color="#93C5FD" />
-                <Text style={styles.bentoValue}>{weather.windSpeed} m/s</Text>
+                <Text style={styles.bentoValue}>{activeWeather.windSpeed} m/s</Text>
                 <Text style={styles.bentoLabel}>Wiatr</Text>
               </View>
 
               <View style={[styles.bentoTile, { backgroundColor: cardBg, borderColor: cardBorder }]}>
                 <Ionicons name="water-outline" size={20} color="#67E8F9" />
-                <Text style={styles.bentoValue}>{weather.humidity}%</Text>
+                <Text style={styles.bentoValue}>{activeWeather.humidity}%</Text>
                 <Text style={styles.bentoLabel}>Wilgotność</Text>
               </View>
             </View>
 
-            {/* KOMPAKTOWA PROGNOZA NA NAJBLIŻSZE GODZINY */}
-            {weather.hourly?.length > 0 && (
+            {activeWeather.hourly?.length > 0 && (
               <View style={[styles.card, { backgroundColor: cardBg, borderColor: cardBorder }]}>
                 <Text style={styles.sectionHeader}>Najbliższe godziny</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.hourlyList}>
-                  {weather.hourly.map((h, idx) => (
+                  {activeWeather.hourly.map((h, idx) => (
                     <View key={h.dt} style={styles.hourChip}>
                       <Text style={styles.hourChipTime}>{idx === 0 ? 'Teraz' : h.time}</Text>
                       <Ionicons name={h.icon} size={20} color="#FFFFFF" />
@@ -275,6 +362,96 @@ export default function WeatherScreen() {
           </>
         )}
       </ScrollView>
+
+      {/* MODAL WYBORU WŁASNEJ LOKALIZACJI */}
+      <Modal
+        visible={locationModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setLocationModal(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalOverlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.modalSheet, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <View style={styles.modalHeader}>
+              <Text style={[styles.modalTitle, { color: colors.text }]}>Wybierz lokalizację</Text>
+              <TouchableOpacity onPress={() => setLocationModal(false)} hitSlop={10}>
+                <Ionicons name="close" size={24} color={colors.subtext} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Przycisk powrotu do GPS */}
+            <TouchableOpacity
+              onPress={handleUseGps}
+              disabled={searchingCity}
+              style={[
+                styles.gpsBtn,
+                {
+                  backgroundColor: !customCity ? colors.primary + '20' : colors.bg,
+                  borderColor: !customCity ? colors.primary : colors.border,
+                },
+              ]}
+            >
+              <Ionicons name="navigate" size={18} color={colors.primary} />
+              <Text style={[styles.gpsBtnText, { color: colors.text }]}>Użyj mojej lokalizacji GPS</Text>
+              {!customCity && <Ionicons name="checkmark-circle" size={18} color={colors.primary} />}
+            </TouchableOpacity>
+
+            {/* Wpisanie własnego miasta */}
+            <Text style={[styles.modalLabel, { color: colors.subtext }]}>Lub wpisz dowolne miasto:</Text>
+            <View style={styles.cityInputRow}>
+              <TextInput
+                value={cityInput}
+                onChangeText={setCityInput}
+                onSubmitEditing={() => handleSelectCustomCity(cityInput)}
+                placeholder="Np. Kraków, Zakopane, Tokio..."
+                placeholderTextColor={colors.muted}
+                returnKeyType="search"
+                style={[styles.cityInput, { color: colors.text, backgroundColor: colors.bg, borderColor: colors.border }]}
+              />
+              <TouchableOpacity
+                onPress={() => handleSelectCustomCity(cityInput)}
+                disabled={searchingCity || !cityInput.trim()}
+                style={[styles.searchBtn, { backgroundColor: colors.primary }]}
+              >
+                {searchingCity ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="search" size={20} color="#FFFFFF" />
+                )}
+              </TouchableOpacity>
+            </View>
+
+            {/* Szybkie podpowiedzi miast */}
+            <Text style={[styles.modalLabel, { color: colors.subtext }]}>Popularne miasta:</Text>
+            <View style={styles.quickChips}>
+              {QUICK_CITIES.map((city) => {
+                const isSelected = customCity?.toLowerCase() === city.toLowerCase();
+                return (
+                  <TouchableOpacity
+                    key={city}
+                    onPress={() => handleSelectCustomCity(city)}
+                    disabled={searchingCity}
+                    style={[
+                      styles.quickChip,
+                      {
+                        backgroundColor: isSelected ? colors.primary : colors.bg,
+                        borderColor: isSelected ? colors.primary : colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.quickChipText, { color: isSelected ? '#FFFFFF' : colors.text }]}>
+                      {city}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </ImageBackground>
   );
 }
@@ -284,7 +461,7 @@ const styles = StyleSheet.create({
   content: {
     paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 12 : 54,
     paddingHorizontal: 18,
-    paddingBottom: 110, // miejsce na pływający pasek zakładek
+    paddingBottom: 110,
     gap: 14,
   },
   topRow: {
@@ -307,6 +484,7 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '700',
+    flexShrink: 1,
   },
   modePill: {
     paddingRight: 6,
@@ -518,5 +696,79 @@ const styles = StyleSheet.create({
   retryText: {
     color: '#FFFFFF',
     fontWeight: '700',
+  },
+  modalOverlay: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+  },
+  modalSheet: {
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderTopWidth: 1,
+    padding: 20,
+    paddingBottom: 34,
+    gap: 12,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  modalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  gpsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 13,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  gpsBtnText: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  modalLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  cityInputRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  cityInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    fontSize: 15,
+  },
+  searchBtn: {
+    width: 48,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  quickChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  quickChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  quickChipText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
 });
