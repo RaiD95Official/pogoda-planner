@@ -99,7 +99,3 @@ Klucze API oraz poświadczenia panelu administratora są całkowicie odizolowane
 
 ---
 
-## 👥 Autorzy projektu
-
-* **[Twoje Imię i Nazwisko]** – Architektura aplikacji, integracja OpenWeather & Gemini AI, moduł Planera i Listy Zakupów, Panel Administratora (QA)[cite: 2, 5]
-* *(Opcjonalnie: Imię i Nazwisko drugiego członka zespołu – zakres prac)*
